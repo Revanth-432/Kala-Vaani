@@ -5,7 +5,7 @@ import {
   TouchableOpacity,
   Image,
   RefreshControl,
-  Alert,
+  Alert, TextInput,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter, useFocusEffect } from 'expo-router';
@@ -34,6 +34,7 @@ interface CraftItem {
   thumbnailUrl: string | null;
   status: string;
   baseStock?: number;
+  availableStock: number;
 }
 
 export default function CatalogScreen() {
@@ -41,6 +42,23 @@ export default function CatalogScreen() {
   const { t, language } = useT();
   const insets = useSafeAreaInsets();
   const { role, session, isLoading } = useAuthStore();
+  const [stock, setStock] = useState<Record<string, string>>({});
+  const saveStock = async (craft: CraftItem) => {
+    const value = stock[craft.id];
+    if (value == null || !/^\d+$/.test(value)) return;
+    try {
+      const response = await fetch(getApiBaseUrl() + '/catalog/' + craft.id + '/stock', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + session?.access_token },
+        body: JSON.stringify({ previous: craft.availableStock, availableStock: Number(value) }),
+      });
+      if (!response.ok) throw new Error((await response.json()).message);
+      setStock(old => { const next = { ...old }; delete next[craft.id]; return next; });
+      await fetchCrafts(true);
+    } catch (err: any) {
+      Alert.alert(t('common.somethingWrong'), err.message);
+    }
+  };
   const [crafts, setCrafts] = useState<CraftItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -334,7 +352,7 @@ export default function CatalogScreen() {
                       </Text>
                       <View className="mt-1 flex-row items-baseline">
                         <Text className="text-2xl font-bold text-artisan-success">
-                          ₹{craft.price || 499}
+                          ₹{craft.price || '—'}
                         </Text>
                         <Text className="ml-2 text-sm text-artisan-muted">
                           {t('catalog.limit', { n: craft.baseStock || 10 })}
@@ -343,6 +361,16 @@ export default function CatalogScreen() {
                     </View>
                   </TouchableOpacity>
 
+                  <View className="mt-3 flex-row items-center" style={{ gap: 10 }}>
+                    <Text>{t('catalog.stock')}</Text>
+                    <TextInput keyboardType="number-pad" accessibilityLabel={t('catalog.stock')}
+                      className="flex-1 rounded-lg border border-artisan-border p-2"
+                      value={stock[craft.id] ?? String(craft.availableStock)}
+                      onChangeText={value => setStock(old => ({ ...old, [craft.id]: value }))} />
+                    <TouchableOpacity onPress={() => saveStock(craft)}>
+                      <Text className="font-bold text-artisan-primary">{t('common.save')}</Text>
+                    </TouchableOpacity>
+                  </View>
                   <View className="mt-3 flex-row border-t border-artisan-border pt-3" style={{ gap: 8 }}>
                     <ActionButton
                       icon={Eye}

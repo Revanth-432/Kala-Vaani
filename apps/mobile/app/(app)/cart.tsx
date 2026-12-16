@@ -40,14 +40,7 @@ export default function CartScreen() {
 
   const handleCheckout = () => {
     if (items.length === 0) return;
-    // Route to checkout using the primary item in cart
-    const firstItem = items[0];
-    if (firstItem) {
-      router.push({
-        pathname: '/(app)/buyer/checkout',
-        params: { productId: firstItem.id },
-      } as any);
-    }
+    router.push({ pathname: '/(app)/buyer/checkout', params: { cart: '1' } } as any);
   };
 
   return (

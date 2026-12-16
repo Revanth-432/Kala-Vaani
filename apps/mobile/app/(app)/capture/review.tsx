@@ -41,6 +41,7 @@ interface ReviewFormData {
   materials: string;
   suggestedPriceRange: string;
   maxOrderLimit: string;
+  availableStock: string;
 }
 
 export default function ReviewScreen() {
@@ -69,8 +70,9 @@ export default function ReviewScreen() {
         'Handmade by traditional artisans with heritage techniques.',
       materials:
         aiGeneratedData?.materials?.join(', ') || 'Natural Materials, Pigments',
-      suggestedPriceRange: aiGeneratedData?.suggestedPriceRange || '₹450 - ₹750',
+      suggestedPriceRange: aiGeneratedData?.suggestedPriceRange || '',
       maxOrderLimit: '10',
+      availableStock: '1',
     },
   });
 
@@ -121,7 +123,8 @@ export default function ReviewScreen() {
       shortDescription: data.shortDescription.trim(),
       materials: data.materials.split(',').map((m) => m.trim()).filter(Boolean),
       suggestedPriceRange: data.suggestedPriceRange.trim(),
-      maxOrderLimit: parseInt(data.maxOrderLimit || '10', 10) || 10,
+      maxOrderLimit: Number(data.maxOrderLimit),
+      availableStock: Number(data.availableStock),
     };
     formData.append('payload', JSON.stringify(catalogPayload));
 
@@ -219,7 +222,7 @@ export default function ReviewScreen() {
           control={control}
           name="suggestedPriceRange"
           render={({ field: { onChange, onBlur, value } }) => (
-            <Field label={t('capture.price')}>
+            <Field label={t('capture.unitPrice')}>
               <IconInput
                 icon={IndianRupee}
                 value={value}
@@ -291,6 +294,14 @@ export default function ReviewScreen() {
                 keyboardType="number-pad"
                 placeholder="10"
               />
+            </Field>
+          )}
+        />
+
+        <Controller control={control} name="availableStock"
+          render={({ field: { onChange, value } }) => (
+            <Field label={t('catalog.stock')}>
+              <IconInput icon={Package} value={value} onChangeText={onChange} keyboardType="number-pad" />
             </Field>
           )}
         />

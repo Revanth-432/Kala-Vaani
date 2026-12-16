@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'crypto';
 import {
   Injectable,
   NotFoundException,
@@ -21,234 +22,225 @@ export class OrdersService {
     private readonly razorpay: RazorpayService,
   ) {}
 
-  /**
-   * Creates a new purchase order for a buyer.
-   */
+  private timer?: NodeJS.Timeout;
+  private sweeping = false;
+
+  onModuleInit() {
+    this.timer = setInterval(() => {
+      if (this.sweeping) return;
+      this.sweeping = true;
+      this.expireReservations()
+        .catch(err => this.logger.error(err.message))
+        .finally(() => { this.sweeping = false; });
+    }, 60000);
+    this.timer.unref();
+  }
+
+  onModuleDestroy() {
+    clearInterval(this.timer);
+  }
+
   async createOrder(buyerId: string, dto: CreateOrderDto) {
-    // Paying for an agreed bulk request: the request decides what is bought and at what price
-    const bulk = dto.inquiryId ? await this.getPayableInquiry(dto.inquiryId, buyerId) : null;
-    if (bulk) {
-      dto.items = [{ productId: bulk.productId, quantity: bulk.requestedQuantity }];
-    }
-
-    if (!dto.items || dto.items.length === 0) {
-      throw new BadRequestException('Order must contain at least one item');
-    }
-
-    const productIds = dto.items.map((i) => i.productId);
-    const products = await this.prisma.product.findMany({
-      where: { id: { in: productIds } },
-      include: {
-        pricing: true,
-        translations: true,
-        media: true,
-      },
-    });
-
-    if (products.length !== productIds.length) {
-      throw new NotFoundException('One or more products in the order could not be found');
-    }
-
-    const firstProduct = products[0];
-    if (!firstProduct) {
-      throw new NotFoundException('No valid products found for order');
-    }
-    const primaryArtisanId = firstProduct.artisanId;
-
-    // Calculate line items and total amount
-    let totalAmount = 0;
-    const orderItemsData = dto.items.map((item) => {
-      const product = products.find((p) => p.id === item.productId)!;
-      const unitPrice = bulk
-        ? Number(bulk.agreedPrice)
-        : product.pricing?.aiRecommendedPrice
-          ? Number(product.pricing.aiRecommendedPrice)
-          : 499;
-
-      const lineTotal = unitPrice * item.quantity;
-      totalAmount += lineTotal;
-
-      return {
-        productId: item.productId,
-        quantity: item.quantity,
-        priceAtPurchase: unitPrice,
-      };
-    });
-
-    // Online payment: open a Razorpay order first, so nothing is saved if it fails
-    const payOnline = dto.paymentMethod === 'ONLINE';
-    let razorpayOrderId: string | null = null;
-    if (payOnline) {
-      if (!this.razorpay.isConfigured()) {
-        throw new ServiceUnavailableException(
-          'Online payment is not set up yet. Please choose Cash on Delivery.',
-        );
+    // The first order's primary key prevents concurrent retries from debiting twice.
+    const checkoutId = dto.requestId
+      ? createHash('sha256').update(JSON.stringify([buyerId, dto])).digest('hex').slice(0, 32)
+          .replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/, '$1-$2-$3-$4-$5')
+      : randomUUID();
+    if (dto.requestId) {
+      const existing = await this.prisma.order.findMany({ where: { buyerId, checkoutId }, include: this.orderInclude });
+      if (existing.length) {
+        const first = existing[0]!;
+        if (existing.some(o => o.status === 'CANCELLED')) throw new BadRequestException('Checkout cancelled.');
+        const summary = this.checkoutResponse(existing);
+        return {
+          ...summary,
+          payment: first.razorpayOrderId && !first.razorpayPaymentId
+            ? this.checkoutDetails(summary, first.razorpayOrderId) : null,
+        };
       }
-      const rzpOrder = await this.razorpay.createOrder(totalAmount, `kv_${Date.now()}`, {
-        buyerId,
-        artisanId: primaryArtisanId,
-      });
-      razorpayOrderId = rzpOrder.id;
     }
+    const bulk = dto.inquiryId ? await this.getPayableInquiry(dto.inquiryId, buyerId) : null;
+    const items = bulk
+      ? [{ productId: bulk.productId, quantity: bulk.requestedQuantity, expectedPrice: undefined }]
+      : dto.items;
+    const ids = items.map(i => i.productId);
+    if (!ids.length || new Set(ids).size !== ids.length) {
+      throw new BadRequestException('Provide one line per product.');
+    }
+    const products = await this.prisma.product.findMany({
+      where: { id: { in: ids }, status: 'PUBLISHED' },
+      include: { pricing: true },
+    });
+    const groups = new Map<string, Prisma.OrderItemCreateManyOrderInput[]>();
+    let paise = 0;
+    for (const item of items) {
+      const p = products.find(p => p.id === item.productId);
+      if (!p) throw new BadRequestException('Product unavailable. Refresh your cart.');
+      const price = Number(bulk ? bulk.agreedPrice : p.pricing?.aiRecommendedPrice);
+      if (!(price > 0) || (!bulk && p.pricing?.currency !== 'INR') ||
+          (item.expectedPrice !== undefined && item.expectedPrice !== price)) {
+        throw new BadRequestException('Price changed or unavailable. Review the item before ordering.');
+      }
+      if (!Number.isSafeInteger(item.quantity) || item.quantity < 1 ||
+          (!bulk && item.quantity > Math.min(p.availableStock, p.baseStock))) {
+        throw new BadRequestException('Quantity exceeds stock or the per-order limit.');
+      }
+      const lines = groups.get(p.artisanId) ?? [];
+      lines.push({ productId: p.id, quantity: item.quantity, priceAtPurchase: price });
+      groups.set(p.artisanId, lines);
+      paise += Math.round(price * 100) * item.quantity;
+    }
+    if (!Number.isSafeInteger(paise) || paise > 9999999999) {
+      throw new BadRequestException('Order total exceeds the supported amount.');
+    }
+    const online = dto.paymentMethod === 'ONLINE';
+    if (online && !this.razorpay.isConfigured()) {
+      throw new ServiceUnavailableException('Online payment unavailable.');
+    }
+    const gateway = online
+      ? await this.razorpay.createOrder(paise / 100, checkoutId, { buyerId, checkoutId })
+      : null;
+    const reservedUntil = online ? new Date(Date.now() + 30 * 60000) : null;
 
-    const orderArgs = {
-      data: {
-        buyerId,
-        artisanId: primaryArtisanId,
-        totalAmount,
-        currency: firstProduct.pricing?.currency || 'INR',
-        status: OrderStatus.PENDING,
-        shippingAddress: dto.shippingAddress,
-        buyerPhone: dto.buyerPhone,
-        buyerNotes: dto.buyerNotes,
-        razorpayOrderId,
-        items: {
-          create: orderItemsData,
-        },
-      },
-      include: {
-        items: {
-          include: {
-            product: {
-              include: {
-                translations: true,
-                media: true,
-              },
-            },
+    const orders = await this.prisma.$transaction(async tx => {
+      // Lock products in a fixed order. A failed conditional update rolls back the entire cart.
+      for (const item of [...items].sort((a, b) => a.productId.localeCompare(b.productId))) {
+        const p = products.find(p => p.id === item.productId)!;
+        const result = await tx.product.updateMany({
+          where: {
+            id: p.id, status: 'PUBLISHED', artisanId: p.artisanId,
+            ...(!bulk && {
+              availableStock: { gte: item.quantity }, baseStock: { gte: item.quantity },
+              pricing: { is: { aiRecommendedPrice: p.pricing!.aiRecommendedPrice, currency: 'INR' } },
+            }),
           },
-        },
-      },
-    } satisfies Prisma.OrderCreateArgs;
-
-    const order = bulk
-      ? await this.prisma.$transaction(async (tx) => {
-          const created = await tx.order.create(orderArgs);
-          // Claim the request; fails if it was paid for meanwhile (no double orders)
-          const { count } = await tx.b2BInquiry.updateMany({
-            where: {
-              id: bulk.id,
-              OR: [
-                { status: InquiryStatus.ACCEPTED },
-                { status: InquiryStatus.ORDERED, orderId: bulk.orderId },
-              ],
-            },
-            data: { status: InquiryStatus.ORDERED, orderId: created.id },
+          // Accepted wholesale quotes are made to order, independent of retail stock.
+          data: bulk ? { updatedAt: new Date() } : { availableStock: { decrement: item.quantity } },
+        });
+        if (!result.count) throw new BadRequestException('Stock or price changed. Refresh your cart.');
+      }
+      const created = [];
+      for (const [artisanId, lines] of groups) {
+        const subtotal = lines.reduce((sum, l) => sum + Math.round(Number(l.priceAtPurchase) * 100) * l.quantity!, 0);
+        const order = await tx.order.create({
+          data: {
+            id: created.length ? randomUUID() : checkoutId,
+            buyerId, artisanId, checkoutId, reservedUntil, stockDebited: !bulk,
+            totalAmount: subtotal / 100, currency: 'INR',
+            shippingAddress: dto.shippingAddress.trim(), buyerPhone: dto.buyerPhone.trim(),
+            buyerNotes: dto.buyerNotes, razorpayOrderId: gateway?.id,
+            items: { create: lines },
+          },
+          include: this.orderInclude,
+        });
+        created.push(order);
+        if (bulk) {
+          const claim = await tx.b2BInquiry.updateMany({
+            where: { id: bulk.id, status: 'ACCEPTED', agreedPrice: bulk.agreedPrice },
+            data: { status: 'ORDERED', orderId: order.id },
           });
-          if (count === 0) {
-            throw new BadRequestException('This bulk request has already been ordered.');
-          }
-          // An earlier online attempt that was never paid is replaced by this order
-          if (bulk.orderId) {
-            await tx.order.update({
-              where: { id: bulk.orderId },
-              data: { status: OrderStatus.CANCELLED },
-            });
-          }
-          return created;
-        })
-      : await this.prisma.order.create(orderArgs);
+          if (!claim.count) throw new BadRequestException('This quote has already been ordered.');
+        }
+      }
+      return created;
+    });
+    await this.prisma.profile.updateMany({
+      where: { userId: buyerId }, data: { address: dto.shippingAddress.trim() },
+    }).catch(err => this.logger.warn(err.message));
+    const result = this.checkoutResponse(orders);
+    return { ...result, payment: gateway ? this.checkoutDetails(result, gateway.id) : null };
+  }
 
-    this.logger.log(
-      `Order created: ${order.id} for artisan ${primaryArtisanId}, total ₹${totalAmount}, ${payOnline ? 'ONLINE' : 'COD'}${bulk ? `, bulk request ${bulk.id}` : ''}`,
-    );
-
-    // Remember the address on the buyer's profile so checkout can fill it next time
-    const address = dto.shippingAddress?.trim();
-    if (address) {
-      await this.prisma.profile
-        .updateMany({ where: { userId: buyerId }, data: { address } })
-        .catch((err) => this.logger.warn(`Could not save address to profile: ${err.message}`));
-    }
-
+  private checkoutResponse(orders: Prisma.OrderGetPayload<{ include: OrdersService['orderInclude'] }>[]) {
+    const summaries = orders.map(o => this.formatOrderResponse(o));
     return {
-      ...this.formatOrderResponse(order),
-      payment: razorpayOrderId ? this.checkoutDetails(order, razorpayOrderId) : null,
+      ...summaries[0]!,
+      orderIds: orders.map(o => o.id),
+      totalAmount: orders.reduce((n, o) => n + Math.round(Number(o.totalAmount) * 100), 0) / 100,
+      items: summaries.flatMap(o => o.items),
+      reservedUntil: orders[0]!.reservedUntil,
+      serverTime: new Date(),
     };
   }
 
-  /**
-   * An accepted bulk request this buyer may pay for. A request already ordered can be
-   * paid again only while its order is an unpaid online checkout (e.g. payment closed).
-   */
-  private async getPayableInquiry(inquiryId: string, buyerId: string) {
-    const inquiry = await this.prisma.b2BInquiry.findUnique({ where: { id: inquiryId } });
-    if (!inquiry || inquiry.b2bBuyerId !== buyerId) {
-      throw new NotFoundException('Bulk request not found');
+  private async getPayableInquiry(id: string, buyerId: string) {
+    const inquiry = await this.prisma.b2BInquiry.findUnique({ where: { id } });
+    if (!inquiry || inquiry.b2bBuyerId !== buyerId || inquiry.status !== InquiryStatus.ACCEPTED ||
+        !inquiry.agreedPrice) {
+      throw new BadRequestException('Quote unavailable or already ordered.');
     }
-    if (inquiry.status === InquiryStatus.ACCEPTED && inquiry.agreedPrice) {
-      return inquiry;
-    }
-    if (inquiry.status === InquiryStatus.ORDERED && inquiry.orderId && inquiry.agreedPrice) {
-      const previous = await this.prisma.order.findUnique({ where: { id: inquiry.orderId } });
-      const unpaidOnline =
-        previous &&
-        previous.status === OrderStatus.PENDING &&
-        previous.razorpayOrderId &&
-        !previous.razorpayPaymentId;
-      if (unpaidOnline) return inquiry;
-      throw new BadRequestException('This bulk request has already been ordered.');
-    }
-    throw new BadRequestException('This bulk request has no agreed price yet.');
+    return inquiry;
   }
 
-  /**
-   * Buyer finished Razorpay Checkout: check the signature, then mark the order as paid.
-   */
   async verifyPayment(orderId: string, buyerId: string, dto: VerifyPaymentDto) {
-    const order = await this.findBuyerOrder(orderId, buyerId);
-
-    if (!order.razorpayOrderId || order.razorpayOrderId !== dto.razorpayOrderId) {
-      throw new BadRequestException('This payment does not belong to this order.');
-    }
-    if (order.razorpayPaymentId) {
-      return this.formatOrderResponse(order); // already verified
-    }
     if (!this.razorpay.verifySignature(dto.razorpayOrderId, dto.razorpayPaymentId, dto.razorpaySignature)) {
-      this.logger.warn(`Invalid Razorpay signature for order ${orderId}`);
       throw new BadRequestException('Payment could not be verified.');
     }
-
-    const updated = await this.prisma.order.update({
-      where: { id: orderId },
-      data: {
-        razorpayPaymentId: dto.razorpayPaymentId,
-        razorpaySignature: dto.razorpaySignature,
-      },
-      include: this.orderInclude,
-    });
-    this.logger.log(`Order ${orderId} paid online (${dto.razorpayPaymentId})`);
-    return this.formatOrderResponse(updated);
+    return this.finishCheckout(orderId, buyerId, dto);
   }
 
-  /**
-   * Buyer gave up on paying online: keep the order and switch it to Cash on Delivery.
-   */
   async switchToCashOnDelivery(orderId: string, buyerId: string) {
-    const order = await this.findBuyerOrder(orderId, buyerId);
-    if (order.razorpayPaymentId) {
-      throw new BadRequestException('This order is already paid online.');
+    const order = await this.prisma.order.findFirst({ where: { id: orderId, buyerId } });
+    if (!order?.razorpayOrderId || order.razorpayPaymentId || !(await this.razorpay.canRelease(order.razorpayOrderId))) {
+      throw new BadRequestException('Payment may be in progress. Check status before switching.');
     }
-    const updated = await this.prisma.order.update({
-      where: { id: orderId },
-      data: { razorpayOrderId: null },
-      include: this.orderInclude,
-    });
-    this.logger.log(`Order ${orderId} switched to Cash on Delivery`);
-    return this.formatOrderResponse(updated);
+    return this.finishCheckout(orderId, buyerId);
   }
 
-  private async findBuyerOrder(orderId: string, buyerId: string) {
-    const order = await this.prisma.order.findUnique({
-      where: { id: orderId },
-      include: this.orderInclude,
+  private async finishCheckout(orderId: string, buyerId: string, dto?: VerifyPaymentDto) {
+    return this.prisma.$transaction(async tx => {
+      const order = await tx.order.findFirst({ where: { id: orderId, buyerId } });
+      if (!order || !order.razorpayOrderId ||
+          (dto && order.razorpayOrderId !== dto.razorpayOrderId)) {
+        throw new BadRequestException('Checkout unavailable.');
+      }
+      const group = order.checkoutId ? { buyerId, checkoutId: order.checkoutId } : { buyerId, id: orderId };
+      if (!order.razorpayPaymentId) {
+        const count = await tx.order.count({ where: group });
+        const updated = await tx.order.updateMany({
+          where: { ...group, status: 'PENDING', razorpayOrderId: order.razorpayOrderId, razorpayPaymentId: null },
+          data: dto
+            ? { razorpayPaymentId: dto.razorpayPaymentId, razorpaySignature: dto.razorpaySignature, reservedUntil: null }
+            : { razorpayOrderId: null, reservedUntil: null },
+        });
+        if (updated.count !== count) throw new BadRequestException('Checkout expired or changed.');
+      } else if (dto?.razorpayPaymentId !== order.razorpayPaymentId) {
+        throw new BadRequestException('Already paid.');
+      }
+      return this.checkoutResponse(await tx.order.findMany({ where: group, include: this.orderInclude }));
     });
-    if (!order) {
-      throw new NotFoundException(`Order with ID ${orderId} not found`);
+  }
+
+  async expireReservations() {
+    const expired = await this.prisma.order.findMany({
+      where: { reservedUntil: { lte: new Date() }, status: 'PENDING', razorpayPaymentId: null },
+      distinct: ['checkoutId'], select: { checkoutId: true, razorpayOrderId: true },
+    });
+    for (const { checkoutId, razorpayOrderId } of expired) {
+      if (!checkoutId || !razorpayOrderId || !(await this.razorpay.canRelease(razorpayOrderId))) continue;
+      await this.prisma.$transaction(async tx => {
+        const orders = await tx.order.findMany({ where: { checkoutId }, include: { items: true } });
+        const changed = await tx.order.updateMany({
+          where: { checkoutId, status: 'PENDING', razorpayOrderId, razorpayPaymentId: null, reservedUntil: { lte: new Date() } },
+          data: { status: 'CANCELLED', reservedUntil: null, stockDebited: false },
+        });
+        if (!changed.count) return;
+        if (changed.count !== orders.length) throw new BadRequestException('Checkout already changed.');
+        for (const order of orders) await this.restoreStock(tx, order);
+      });
     }
-    if (order.buyerId !== buyerId) {
-      throw new ForbiddenException('Only the buyer can pay for this order');
+  }
+
+  private async restoreStock(tx: Prisma.TransactionClient, order: Prisma.OrderGetPayload<{ include: { items: true } }>) {
+    if (order.stockDebited) {
+      for (const item of order.items) {
+        await tx.product.update({ where: { id: item.productId }, data: { availableStock: { increment: item.quantity } } });
+      }
+    } else {
+      await tx.b2BInquiry.updateMany({
+        where: { orderId: order.id, status: 'ORDERED' }, data: { status: 'ACCEPTED', orderId: null },
+      });
     }
-    return order;
   }
 
   private readonly orderInclude = {
@@ -266,7 +258,7 @@ export class OrdersService {
 
   /** What the app needs to open Razorpay Checkout (never includes the secret) */
   private checkoutDetails(order: any, razorpayOrderId: string) {
-    const firstTitle = order.items?.[0]?.product?.translations?.[0]?.title;
+    const firstTitle = order.items?.length === 1 ? order.items[0].title : null;
     return {
       provider: 'razorpay',
       keyId: this.razorpay.publicKeyId,
@@ -278,14 +270,7 @@ export class OrdersService {
     };
   }
 
-  /**
-   * Retrieves incoming customer orders for an artisan.
-   */
-  /**
-   * Seller analytics. A sale is an order that was not cancelled and is not an
-   * online checkout left unpaid (same rule as the buyer count on products).
-   * Months follow India time.
-   */
+  // Only delivered sales contribute to revenue.
   async getArtisanAnalytics(artisanId: string) {
     const MONTHS = 12;
     const sales = await this.prisma.order.findMany({
@@ -321,7 +306,7 @@ export class OrdersService {
     const byMonth = new Map(monthly.map((m) => [m.month, m]));
     for (const order of sales) {
       const bucket = byMonth.get(monthKey(order.createdAt));
-      if (bucket) {
+      if (bucket && order.status === OrderStatus.DELIVERED) {
         bucket.revenue += Number(order.totalAmount);
         bucket.orders += 1;
       }
@@ -331,7 +316,7 @@ export class OrdersService {
       buyerCount: new Set(sales.map((o) => o.buyerId)).size,
       currentOrders: sales.filter((o) => openStatuses.includes(o.status)).length,
       totalOrders: sales.length,
-      totalRevenue: round2(sales.reduce((sum, o) => sum + Number(o.totalAmount), 0)),
+      totalRevenue: round2(sales.filter(o => o.status === OrderStatus.DELIVERED).reduce((sum, o) => sum + Number(o.totalAmount), 0)),
       avgProductPrice: prices.length ? round2(prices.reduce((a, b) => a + b, 0) / prices.length) : null,
       productCount: products.length,
       monthly: monthly.map((m) => ({ ...m, revenue: round2(m.revenue) })),
@@ -433,25 +418,25 @@ export class OrdersService {
       throw new ForbiddenException('Only the designated artisan or an admin can update this order');
     }
 
-    const updated = await this.prisma.order.update({
-      where: { id: orderId },
-      data: { status: newStatus },
-      include: {
-        items: {
-          include: {
-            product: {
-              include: {
-                translations: true,
-                media: true,
-              },
-            },
-          },
-        },
-      },
+    const allowed: Record<OrderStatus, OrderStatus[]> = {
+      PENDING: ['CONFIRMED', 'CANCELLED'],
+      CONFIRMED: ['SHIPPED', 'CANCELLED'],
+      SHIPPED: ['DELIVERED'], DELIVERED: [], CANCELLED: [],
+    };
+    if (!allowed[order.status].includes(newStatus) ||
+        (order.razorpayOrderId && (!order.razorpayPaymentId || newStatus === 'CANCELLED'))) {
+      throw new BadRequestException('Invalid transition or payment requires reconciliation.');
+    }
+    return this.prisma.$transaction(async tx => {
+      const result = await tx.order.updateMany({
+        where: { id: orderId, status: order.status },
+        data: { status: newStatus, ...(newStatus === 'CANCELLED' && { stockDebited: false }) },
+      });
+      if (!result.count) throw new BadRequestException('Order already updated.');
+      const updated = await tx.order.findUniqueOrThrow({ where: { id: orderId }, include: this.orderInclude });
+      if (newStatus === 'CANCELLED') await this.restoreStock(tx, { ...updated, stockDebited: order.stockDebited });
+      return this.formatOrderResponse(updated);
     });
-
-    this.logger.log(`Order ${orderId} status updated to ${newStatus} by user ${userId}`);
-    return this.formatOrderResponse(updated);
   }
 
   private formatOrderResponse(order: any) {

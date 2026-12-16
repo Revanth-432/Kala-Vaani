@@ -93,7 +93,7 @@ export default function ProcessingScreen() {
       shortDescription: 'Handcrafted piece made with traditional methods.',
       materials: ['Handmade Materials'],
       craftType: 'Traditional Art',
-      suggestedPriceRange: '₹500 - ₹800',
+      suggestedPriceRange: '',
     });
     router.replace('/(app)/capture/review');
   };

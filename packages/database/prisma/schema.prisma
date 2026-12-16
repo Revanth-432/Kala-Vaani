@@ -124,6 +124,7 @@ model Product {
   artisanId    String        @map("artisan_id") @db.Uuid
   category     String        @map("category")
   status       ProductStatus @default(DRAFT) @map("status")
+  availableStock Int @default(0) @map("available_stock")
   baseStock    Int           @default(1) @map("base_stock")
   // Smallest quantity a bulk (wholesale) request may ask for; null = app default
   minBulkQty   Int?          @map("min_bulk_qty")
@@ -315,6 +316,9 @@ model Order {
   buyerNotes      String?     @map("buyer_notes") @db.Text
   // Online payment (Razorpay). No Razorpay order id = Cash on Delivery.
   // The payment id is stored only after the payment signature is verified.
+  checkoutId String? @map("checkout_id") @db.Uuid
+  stockDebited Boolean @default(false) @map("stock_debited")
+  reservedUntil DateTime? @map("reserved_until")
   razorpayOrderId   String?   @map("razorpay_order_id")
   razorpayPaymentId String?   @map("razorpay_payment_id")
   razorpaySignature String?   @map("razorpay_signature")
@@ -326,6 +330,8 @@ model Order {
   items           OrderItem[]
 
   @@map("orders")
+  @@index([checkoutId])
+  @@index([reservedUntil])
   @@index([buyerId])
   @@index([artisanId])
   @@index([status])

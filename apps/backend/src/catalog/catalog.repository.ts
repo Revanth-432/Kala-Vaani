@@ -38,9 +38,7 @@ export class CatalogRepository {
         : [];
 
     return this.prisma.$transaction(async (tx) => {
-      const parsedStock = dto.maxOrderLimit
-        ? Math.max(1, parseInt(String(dto.maxOrderLimit), 10) || 10)
-        : 10;
+      const parsedStock = Number(dto.maxOrderLimit);
 
       // 1. Create Core Product
       const product = await tx.product.create({
@@ -49,6 +47,7 @@ export class CatalogRepository {
           category: dto.category,
           status: ProductStatus.PUBLISHED,
           baseStock: parsedStock,
+          availableStock: dto.availableStock,
         },
       });
 

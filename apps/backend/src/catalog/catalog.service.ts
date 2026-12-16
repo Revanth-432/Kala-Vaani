@@ -46,6 +46,13 @@ export class CatalogService {
       throw new BadRequestException('A product craft image file is required for cataloging.');
     }
 
+    const pricing = this.pricingService.calculateFromAiRange(dto.suggestedPriceRange);
+    this.validateStock(dto.availableStock);
+    if (typeof dto.maxOrderLimit !== 'number' || dto.maxOrderLimit < 1) {
+      throw new BadRequestException('Enter a positive order limit.');
+    }
+    this.validateStock(dto.maxOrderLimit);
+
     this.logger.log(`Starting smart publish for artisan: ${user.id} - ${dto.title}`);
 
     // Ensure user exists in our database
@@ -72,8 +79,6 @@ export class CatalogService {
       );
     }
 
-    // 3. Compute pricing breakdown
-    const pricing = this.pricingService.calculateFromAiRange(dto.suggestedPriceRange);
 
     // 4. Execute atomic database transaction
     const product = await this.catalogRepository.createPublishedProduct({
@@ -133,15 +138,29 @@ export class CatalogService {
         marketingUrl: marketingAsset?.url || null,
         status: p.status,
         baseStock: p.baseStock,
+        availableStock: p.availableStock,
         createdAt: p.createdAt,
       };
 
     });
   }
 
-  /**
-   * Updates craft status (ARCHIVED or PUBLISHED)
-   */
+  private validateStock(n: number) {
+    if (!Number.isInteger(n) || n < 0 || n > 2147483647) {
+      throw new BadRequestException('Enter a whole number of units.');
+    }
+  }
+
+  async setStock(id: string, artisanId: string, previous: number, availableStock: number) {
+    this.validateStock(previous);
+    this.validateStock(availableStock);
+    const result = await this.prisma.product.updateMany({
+      where: { id, artisanId, availableStock: previous }, data: { availableStock },
+    });
+    if (!result.count) throw new BadRequestException('Inventory changed. Refresh and try again.');
+    return { id, availableStock };
+  }
+
   async updateStatus(productId: string, artisanId: string, status: ProductStatus) {
     try {
       return await this.catalogRepository.updateProductStatus(productId, artisanId, status);

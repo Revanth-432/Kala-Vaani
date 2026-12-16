@@ -415,3 +415,25 @@ If you like this project,
 ---
 
 > **Kala Vaani — Preserving India's Craft Heritage through AI.**
+
+## Phase 1 checkout and inventory
+
+For existing PostgreSQL installations, pause checkout, back up the database and apply [phase1_inventory.sql](packages/database/prisma/phase1_inventory.sql) once before deploying the updated API and app. Fresh installations using the updated Prisma schema already contain the columns. Regenerate the database client with `npm run generate -w @artisan/database`.
+
+- Existing products start with zero available retail units. The old `baseStock` field is a per-order cap, not a physical count. Sellers should enter the actual unreserved quantity in Catalog before retail sales resume. Reconcile legacy open orders separately. Cancelling a legacy order does not credit inventory that was never deducted.
+- New listings accept a positive INR unit price or a range. The range midpoint rounds to the nearest paise. Accepted wholesale quotes are made to order and use the negotiated quantity and price.
+- Checkout creates one order per artisan. The result includes all order IDs, the combined total and a single optional Razorpay payment. An unchanged retry on the same checkout screen reuses the request ID. Pending online orders hold units for 30 minutes. The API checks expired reservations every minute while running and releases them only if the gateway reports no payments or only failed attempts. Reconcile unresolved transactions before releasing them. Paid online cancellations need a refund workflow.
+
+### Regression tests
+
+Run `npm run test:phase1` from the repository root after generating Prisma Client. This builds both TypeScript packages, checks the mobile app and runs the Node tests. PostgreSQL tests are skipped unless `PHASE1_TEST_URL` points to a disposable local database with the schema name `kv_phase1`. The payment gateway and mobile storage are simulated.
+
+Example PowerShell setup for a disposable local PostgreSQL instance with a configured test account
+
+```powershell
+$env:PHASE1_TEST_URL = 'postgresql://testuser:testpassword@127.0.0.1:5432/testdb?schema=kv_phase1'
+$env:DATABASE_URL = $env:PHASE1_TEST_URL
+$env:DIRECT_URL = $env:PHASE1_TEST_URL
+npx prisma db push --schema packages/database/prisma/schema.prisma
+npm run test:phase1
+```

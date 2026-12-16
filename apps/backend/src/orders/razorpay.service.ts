@@ -80,6 +80,22 @@ export class RazorpayService {
     return { id: data.id, amount: data.amount, currency: data.currency };
   }
 
+  /** Keep stock held if the gateway is unavailable or a payment may still settle. */
+  async canRelease(id: string): Promise<boolean> {
+    if (!this.isConfigured()) return false;
+    try {
+      const auth = Buffer.from(this.keyId + ':' + this.keySecret).toString('base64');
+      const response = await fetch('https://api.razorpay.com/v1/orders/' + encodeURIComponent(id) + '/payments', {
+        headers: { Authorization: 'Basic ' + auth }, signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) return false;
+      const data = await response.json() as { items: { status: string }[] };
+      return data.items.every(payment => payment.status === 'failed');
+    } catch {
+      return false;
+    }
+  }
+
   /** Checks razorpay_signature = HMAC_SHA256(order_id + "|" + payment_id, key_secret) */
   verifySignature(razorpayOrderId: string, razorpayPaymentId: string, signature: string): boolean {
     const expected = createHmac('sha256', this.keySecret)

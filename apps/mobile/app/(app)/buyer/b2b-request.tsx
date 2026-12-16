@@ -110,8 +110,8 @@ export default function BuyerB2BRequestScreen() {
   }, [productId]);
 
   const handleSubmitInquiry = async () => {
-    const qty = parseInt(requestedQuantity, 10);
-    if (isNaN(qty) || qty < 1) {
+    const qty = Number(requestedQuantity);
+    if (!Number.isSafeInteger(qty) || qty < 1 || qty > 2147483647) {
       Alert.alert(t('buyer.qtyTitle'), t('buyer.qtyMsg'));
       return;
     }
@@ -120,8 +120,8 @@ export default function BuyerB2BRequestScreen() {
       return;
     }
 
-    const price = parseFloat(targetPrice);
-    if (!price || price <= 0) {
+    const price = Number(targetPrice);
+    if (!/^\d{1,8}(?:\.\d{1,2})?$/.test(targetPrice.trim()) || price < 1) {
       Alert.alert(t('bulk.priceTitle'), t('bulk.priceMsg'));
       return;
     }
@@ -278,7 +278,7 @@ export default function BuyerB2BRequestScreen() {
                 {t('common.by', { name: product.artisan.name })} · {product.artisan.region || 'India'}
               </Text>
               <Text className="text-base text-artisan-muted">
-                {t('buyer.retailEach', { p: product.pricing.recommendedPrice || 499 })}
+                {t('buyer.retailEach', { p: product.pricing.recommendedPrice || '—' })}
               </Text>
             </View>
           </View>

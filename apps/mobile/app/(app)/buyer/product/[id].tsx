@@ -50,6 +50,7 @@ interface ProductDetail {
   minBulkQty?: number;
   rating?: ProductRating;
   reviews?: ProductReview[];
+  baseStock?: number;
   pricing: {
     recommendedPrice?: number | null;
     currency: string;
@@ -344,7 +345,7 @@ export default function BuyerProductDetailScreen() {
           <Text className="mt-1 text-2xl font-bold text-artisan-slate">{product.title}</Text>
           <View className="mt-2 flex-row items-center">
             <Text className="text-3xl font-bold text-artisan-success">
-              ₹{product.pricing.recommendedPrice || 499}
+              {product.pricing.recommendedPrice ? '₹' + product.pricing.recommendedPrice : '—'}
             </Text>
             <View className="ml-3 flex-row items-center rounded-full bg-green-50 px-3 py-1">
               <ShieldCheck color={COLORS.success} size={16} />
@@ -440,7 +441,8 @@ export default function BuyerProductDetailScreen() {
       >
         <View className="flex-1">
           <Button
-            label={t('buyer.buyPrice', { p: product.pricing.recommendedPrice || 499 })}
+            disabled={!product.baseStock || !product.pricing.recommendedPrice}
+            label={product.baseStock && product.pricing.recommendedPrice ? t('buyer.buyPrice', { p: product.pricing.recommendedPrice }) : t('buyer.unavailable')}
             icon={ShoppingBag}
             onPress={() => router.push(`/(app)/buyer/checkout?productId=${product.id}` as any)}
           />
