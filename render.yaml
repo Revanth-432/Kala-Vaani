@@ -51,3 +51,8 @@ services:
         sync: false
       - key: RAZORPAY_KEY_SECRET
         sync: false
+
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false
+      - key: RAZORPAY_LINKED_ACCOUNTS
+        sync: false

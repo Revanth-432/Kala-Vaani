@@ -78,6 +78,7 @@ test('PostgreSQL order lifecycle', { skip: !process.env.PHASE1_TEST_URL }, async
   const stock = async id => (await db.product.findUniqueOrThrow({ where: { id } })).availableStock;
   let gatewayId, charged, releasable = true;
   const service = new OrdersService(db, {
+    payments: async id => [{ id: 'paid', order_id: id, amount: Math.round(charged * 100), currency: 'INR', status: 'captured' }],
     isConfigured: () => true, verifySignature: () => true, canRelease: async () => releasable,
     createOrder: async amount => { charged = amount; gatewayId = randomUUID(); return { id: gatewayId }; },
   });

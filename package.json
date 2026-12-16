@@ -3,7 +3,8 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "test:phase1": "npm run build -w @artisan/database && npm run build -w @artisan/backend && tsc -p apps/mobile --noEmit && node --test tests/phase1.test.cjs"
+    "test:phase1": "npm run build -w @artisan/database && npm run build -w @artisan/backend && tsc -p apps/mobile --noEmit && node --test tests/phase1.test.cjs",
+    "test:phase2": "npm run build -w @artisan/database && npm run build -w @artisan/backend && tsc -p apps/mobile --noEmit && node --test --test-concurrency=1 tests/phase1.test.cjs tests/phase2.test.cjs"
   },
   "workspaces": [
     "apps/*",

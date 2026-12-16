@@ -1,5 +1,5 @@
 import {
-  Controller,
+  Controller, Headers, Req, RawBodyRequest, Query,
   Post,
   Get,
   Patch,
@@ -16,6 +16,10 @@ import {
   ApiResponse,
   ApiParam,
 } from '@nestjs/swagger';
+import type { Request } from 'express';
+import { RolesGuard } from '../auth/guards/roles.guard';
+import { Roles } from '../common/decorators/roles.decorator';
+import { UserRole } from '@artisan/database';
 import { OrdersService } from './orders.service';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { UpdateOrderStatusDto } from './dto/update-order-status.dto';
@@ -46,6 +50,39 @@ export class OrdersController {
     @Body() dto: CreateOrderDto,
   ) {
     return this.ordersService.createOrder(user.id, dto);
+  }
+
+  @Post(':id/reconcile')
+  @HttpCode(200)
+  reconcile(@Param('id') id: string, @CurrentUser() user: AuthenticatedUser) {
+    return this.ordersService.reconcile(id, user.id);
+  }
+
+  @Post(':id/cancel')
+  @HttpCode(200)
+  cancel(@Param('id') id: string, @CurrentUser() user: AuthenticatedUser) {
+    return this.ordersService.cancel(id, user.id);
+  }
+
+  @Get('finance')
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.ADMIN)
+  finance(@Query('after') after?: string) {
+    return this.ordersService.financeQueue(after);
+  }
+
+  @Post(':id/settle')
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.ADMIN)
+  settle(@Param('id') id: string, @CurrentUser() user: AuthenticatedUser) {
+    return this.ordersService.startMovement(id, user.id, 'TRANSFER');
+  }
+
+  @Post(':id/movement/:reference')
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.ADMIN)
+  sync(@Param('id') id: string, @Param('reference') reference: string) {
+    return this.ordersService.syncMovement(id, reference);
   }
 
   @Get('artisan')
@@ -137,5 +174,16 @@ export class OrdersController {
       dto.status,
       user.roles || [],
     );
+  }
+}
+
+@Controller('webhooks')
+export class PaymentWebhookController {
+  constructor(private readonly orders: OrdersService) {}
+
+  @Post('razorpay')
+  @HttpCode(200)
+  receive(@Req() request: RawBodyRequest<Request>, @Headers('x-razorpay-signature') signature: string) {
+    return this.orders.processWebhook(request.rawBody ?? Buffer.alloc(0), signature);
   }
 }

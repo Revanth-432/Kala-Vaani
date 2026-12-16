@@ -53,6 +53,8 @@ interface Order {
   totalAmount: number;
   status: 'PENDING' | 'CONFIRMED' | 'SHIPPED' | 'DELIVERED' | 'CANCELLED';
   paymentMethod?: 'COD' | 'ONLINE';
+  moneyAction?: 'TRANSFER' | 'REFUND';
+  moneyStatus?: string;
   paymentStatus?: 'PENDING' | 'PAID';
   createdAt: string;
   items: OrderItem[];
@@ -207,7 +209,15 @@ export default function ArtisanOrdersScreen() {
           </View>
           <View style={{ gap: 6 }}>
             <StatusChip status={item.status} />
-            <PaymentChip method={item.paymentMethod} status={item.paymentStatus} />
+            {item.moneyAction ? (
+              <Text className="font-bold text-artisan-primary">
+                {t(item.moneyStatus === 'REVIEW' ? 'pay.review' :
+                  item.moneyStatus === 'REFUNDED' ? 'pay.refunded' :
+                  item.moneyStatus === 'SETTLED' ? 'pay.settled' :
+                  item.moneyStatus === 'TRANSFERRED' ? 'pay.transferred' :
+                  item.moneyAction === 'REFUND' ? 'pay.refunding' : 'pay.transferring')}
+              </Text>
+            ) : <PaymentChip method={item.paymentMethod} status={item.paymentStatus} />}
           </View>
         </View>
 
@@ -288,7 +298,7 @@ export default function ArtisanOrdersScreen() {
 
         {/* Next step */}
         <View className="mt-3">
-          {item.status === 'PENDING' && !(item.paymentMethod === 'ONLINE' && item.paymentStatus !== 'PAID') ? (
+          {!item.moneyAction && item.status === 'PENDING' && !(item.paymentMethod === 'ONLINE' && item.paymentStatus !== 'PAID') ? (
             <Button
               key="accept"
               label={t('orders.accept')}
@@ -297,7 +307,7 @@ export default function ArtisanOrdersScreen() {
               onPress={() => handleUpdateOrderStatus(item.id, 'CONFIRMED')}
             />
           ) : null}
-          {item.status === 'CONFIRMED' ? (
+          {!item.moneyAction && item.status === 'CONFIRMED' ? (
             <Button
               key="ship"
               label={t('orders.markSent')}

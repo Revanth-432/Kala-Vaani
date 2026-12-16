@@ -30,6 +30,7 @@ export class OrdersService {
       if (this.sweeping) return;
       this.sweeping = true;
       this.expireReservations()
+        .then(() => this.reconcileOutstanding())
         .catch(err => this.logger.error(err.message))
         .finally(() => { this.sweeping = false; });
     }, 60000);
@@ -44,7 +45,7 @@ export class OrdersService {
     // The first order's primary key prevents concurrent retries from debiting twice.
     const checkoutId = dto.requestId
       ? createHash('sha256').update(JSON.stringify([buyerId, dto])).digest('hex').slice(0, 32)
-          .replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/, '$1-$2-$3-$4-$5')
+          .replace(/(.{8})(.{4}).(.{3}).(.{3})(.{12})/, '$1-$2-4$3-a$4-$5')
       : randomUUID();
     if (dto.requestId) {
       const existing = await this.prisma.order.findMany({ where: { buyerId, checkoutId }, include: this.orderInclude });
@@ -176,7 +177,183 @@ export class OrdersService {
     if (!this.razorpay.verifySignature(dto.razorpayOrderId, dto.razorpayPaymentId, dto.razorpaySignature)) {
       throw new BadRequestException('Payment could not be verified.');
     }
-    return this.finishCheckout(orderId, buyerId, dto);
+    return this.reconcile(orderId, buyerId, dto);
+  }
+
+  async reconcile(id: string, buyerId?: string, checkout?: VerifyPaymentDto) {
+    const order = await this.prisma.order.findFirst({ where: { id, buyerId } });
+    if (!order?.razorpayOrderId || (checkout && order.razorpayOrderId !== checkout.razorpayOrderId)) {
+      throw new BadRequestException('Checkout unavailable.');
+    }
+    if (order.razorpayPaymentId) {
+      if (checkout && checkout.razorpayPaymentId !== order.razorpayPaymentId) {
+        throw new BadRequestException('Payment mismatch.');
+      }
+      return this.finishCheckout(id, order.buyerId, {
+        razorpayOrderId: order.razorpayOrderId, razorpayPaymentId: order.razorpayPaymentId,
+        razorpaySignature: order.razorpaySignature ?? '',
+      });
+    }
+    const payments = await this.razorpay.payments(order.razorpayOrderId);
+    const captured = payments.find(p => p.status === 'captured' && p.order_id === order.razorpayOrderId &&
+      (!checkout || p.id === checkout.razorpayPaymentId));
+    if (!captured?.id) throw new BadRequestException('Payment capture is still pending.');
+    const group = await this.prisma.order.findMany({
+      where: { buyerId: order.buyerId, ...(order.checkoutId ? { checkoutId: order.checkoutId } : { id }) },
+    });
+    const total = group.reduce((n, o) => n + Math.round(Number(o.totalAmount) * 100), 0);
+    if (captured.currency !== 'INR' || total !== captured.amount || captured.amount_refunded ||
+        group.some(o => o.currency !== 'INR' || o.razorpayOrderId !== order.razorpayOrderId)) {
+      throw new BadRequestException('Captured amount or currency does not match checkout.');
+    }
+    return this.finishCheckout(id, order.buyerId, {
+      razorpayOrderId: order.razorpayOrderId, razorpayPaymentId: captured.id,
+      razorpaySignature: checkout?.razorpaySignature ?? '',
+    });
+  }
+
+  async financeQueue(after?: string) {
+    return this.prisma.order.findMany({
+      where: { OR: [
+        { paymentIssue: { not: null } },
+        { moneyStatus: { in: ['SUBMITTED', 'PENDING', 'TRANSFERRED', 'REVIEW'] } },
+        { status: 'DELIVERED', razorpayPaymentId: { not: null }, moneyAction: null },
+      ] },
+      select: { id: true, artisanId: true, status: true, totalAmount: true, currency: true,
+        paymentIssue: true, previousGatewayId: true, razorpayOrderId: true, razorpayPaymentId: true,
+        moneyReference: true, moneyAction: true, moneyStatus: true, updatedAt: true },
+      orderBy: { id: 'asc' }, take: 100,
+      ...(after && { cursor: { id: after }, skip: 1 }),
+    });
+  }
+
+  async processWebhook(raw: Buffer, signature: string) {
+    if (!this.razorpay.verifyWebhook(raw, signature)) throw new ForbiddenException('Invalid webhook signature.');
+    const { event, payload } = JSON.parse(raw.toString('utf8'));
+    if (event === 'payment.captured' || event === 'order.paid') {
+      const gatewayId = payload?.payment?.entity?.order_id ?? payload?.order?.entity?.id;
+      if (typeof gatewayId !== 'string' || !gatewayId) throw new BadRequestException('Missing gateway order.');
+      const order = await this.prisma.order.findFirst({
+        where: { OR: [{ razorpayOrderId: gatewayId }, { previousGatewayId: gatewayId }] },
+      });
+      if (order && !order.razorpayPaymentId) {
+        if (order.previousGatewayId || order.status === 'CANCELLED') {
+          await this.prisma.order.updateMany({
+            where: { OR: [{ razorpayOrderId: gatewayId }, { previousGatewayId: gatewayId }] },
+            data: { paymentIssue: 'LATE_CAPTURE' },
+          });
+        } else {
+          await this.reconcile(order.id);
+        }
+      }
+    } else if (['refund.created', 'refund.processed', 'refund.failed', 'transfer.processed', 'transfer.failed', 'transfer.settled'].includes(event)) {
+      const entity = payload?.refund?.entity ?? payload?.transfer?.entity;
+      if (entity?.id && entity.notes?.kala_order) {
+        await this.syncMovement(entity.notes.kala_order, entity.id);
+      }
+    }
+    return { received: true };
+  }
+
+  async cancel(id: string, buyerId: string) {
+    const order = await this.prisma.order.findFirst({ where: { id, buyerId } });
+    if (!order) throw new NotFoundException('Order unavailable.');
+    if (!order.razorpayOrderId) return this.updateOrderStatus(id, buyerId, 'CANCELLED', []);
+    return this.startMovement(id, buyerId, 'REFUND');
+  }
+
+  // Persist the exclusive claim before contacting the provider. A timeout must never
+  // trigger a second debit. Signed callbacks or an admin can attach the original reference.
+  async startMovement(id: string, actor: string, action: 'REFUND' | 'TRANSFER') {
+    const order = await this.prisma.order.findUniqueOrThrow({ where: { id } });
+    const refund = action === 'REFUND';
+    if (!order.razorpayPaymentId || !order.razorpayOrderId || order.currency !== 'INR' ||
+        (refund ? !['PENDING', 'CONFIRMED'].includes(order.status) : order.status !== 'DELIVERED')) {
+      throw new BadRequestException('Order is not eligible.');
+    }
+    if (order.moneyAction) {
+      if (order.moneyAction !== action) throw new BadRequestException('Conflicting transaction.');
+      return { action, status: order.moneyStatus };
+    }
+    const payments = await this.razorpay.payments(order.razorpayOrderId);
+    // Never disburse against a different payment.
+    const payment = payments.find(p => p.id === order.razorpayPaymentId && p.order_id === order.razorpayOrderId);
+    const amount = Math.round(Number(order.totalAmount) * 100);
+    if (!payment || payment.status !== 'captured' || payment.currency !== 'INR' ||
+        !Number.isSafeInteger(payment.amount) || payment.amount - (payment.amount_refunded ?? 0) < amount) {
+      throw new BadRequestException('Verify remaining captured funds before proceeding.');
+    }
+    const account = refund ? undefined : this.razorpay.linkedAccount(order.artisanId);
+    const claim = await this.prisma.order.updateMany({
+      where: { id, status: order.status, moneyAction: null, razorpayPaymentId: order.razorpayPaymentId },
+      data: { moneyAction: action, moneyStatus: 'SUBMITTED', moneyActor: actor, moneyAccount: account },
+    });
+    if (!claim.count) throw new BadRequestException('Order already changed.');
+    try {
+      const movement = await this.razorpay.moveFunds(order.razorpayPaymentId, id,
+        Math.round(Number(order.totalAmount) * 100), account);
+      if (!movement?.id) throw new Error();
+      await this.prisma.order.updateMany({
+        where: { id, moneyReference: null, moneyStatus: 'SUBMITTED' }, data: { moneyReference: movement.id },
+      });
+      return await this.syncMovement(id, movement.id);
+    } catch {
+      await this.prisma.order.updateMany({
+        where: { id, moneyStatus: 'SUBMITTED' }, data: { moneyStatus: 'REVIEW' },
+      });
+      const current = await this.prisma.order.findUniqueOrThrow({ where: { id } });
+      return { action, status: current.moneyStatus };
+    }
+  }
+
+  async syncMovement(id: string, reference: string) {
+    const order = await this.prisma.order.findUniqueOrThrow({ where: { id } });
+    const refund = order.moneyAction === 'REFUND';
+    if (!order.moneyAction || !/^(rfnd|trf)_[\w-]+$/.test(reference) || (order.moneyReference && order.moneyReference !== reference)) {
+      throw new BadRequestException('Unknown transaction.');
+    }
+    const result = await this.razorpay.movement(reference, refund);
+    if (result?.id !== reference || result.notes?.kala_order !== id || result.currency !== 'INR' ||
+        result.amount !== Math.round(Number(order.totalAmount) * 100) ||
+        (refund ? result.payment_id !== order.razorpayPaymentId :
+          result.source !== order.razorpayPaymentId || result.recipient !== order.moneyAccount)) {
+      throw new BadRequestException('Gateway transaction mismatch.');
+    }
+    const processed = result.status === 'processed';
+    const status = result.status === 'failed' || result.status === 'reversed' ? 'REVIEW' :
+      !processed ? 'PENDING' : refund ? 'REFUNDED' :
+      result.settlement_status === 'settled' ? 'SETTLED' : 'TRANSFERRED';
+    const cancel = status === 'REFUNDED';
+    return this.prisma.$transaction(async tx => {
+      const updated = await tx.order.updateMany({
+        where: { id, moneyStatus: order.moneyStatus, moneyReference: order.moneyReference,
+          NOT: { moneyStatus: { in: ['REFUNDED', 'SETTLED'] } } },
+        data: { moneyStatus: status, moneyReference: reference,
+          ...(cancel && { status: 'CANCELLED', stockDebited: false }) },
+      });
+      const current = await tx.order.findUniqueOrThrow({ where: { id }, include: { items: true } });
+      if (updated.count && cancel) await this.restoreStock(tx, { ...current, stockDebited: order.stockDebited });
+      return { action: current.moneyAction, status: current.moneyStatus };
+    });
+  }
+
+  async reconcileOutstanding() {
+    const orders = await this.prisma.order.findMany({
+      where: { OR: [
+        { status: 'PENDING', razorpayOrderId: { not: null }, razorpayPaymentId: null },
+        { moneyReference: { not: null }, moneyStatus: { in: ['SUBMITTED', 'PENDING', 'TRANSFERRED', 'REVIEW'] } },
+      ] },
+      distinct: ['razorpayOrderId', 'moneyReference'],
+      select: { id: true, moneyReference: true },
+    });
+    for (const order of orders) {
+      try {
+        if (order.moneyReference) await this.syncMovement(order.id, order.moneyReference);
+        else await this.reconcile(order.id);
+      } catch (error) {
+        if (!(error instanceof BadRequestException)) this.logger.warn('Gateway unavailable for order ' + order.id);
+      }
+    }
   }
 
   async switchToCashOnDelivery(orderId: string, buyerId: string) {
@@ -200,8 +377,8 @@ export class OrdersService {
         const updated = await tx.order.updateMany({
           where: { ...group, status: 'PENDING', razorpayOrderId: order.razorpayOrderId, razorpayPaymentId: null },
           data: dto
-            ? { razorpayPaymentId: dto.razorpayPaymentId, razorpaySignature: dto.razorpaySignature, reservedUntil: null }
-            : { razorpayOrderId: null, reservedUntil: null },
+            ? { razorpayPaymentId: dto.razorpayPaymentId, razorpaySignature: dto.razorpaySignature || null, reservedUntil: null }
+            : { previousGatewayId: order.razorpayOrderId, razorpayOrderId: null, reservedUntil: null },
         });
         if (updated.count !== count) throw new BadRequestException('Checkout expired or changed.');
       } else if (dto?.razorpayPaymentId !== order.razorpayPaymentId) {
@@ -414,10 +591,12 @@ export class OrdersService {
     const isAdmin = userRoles.includes('ADMIN');
     const isOrderArtisan = order.artisanId === userId;
 
-    if (!isOrderArtisan && !isAdmin) {
+    const buyerCancel = order.buyerId === userId && newStatus === 'CANCELLED';
+    if (!buyerCancel && !isOrderArtisan && !isAdmin) {
       throw new ForbiddenException('Only the designated artisan or an admin can update this order');
     }
 
+    // Payment operations block fulfillment until resolved.
     const allowed: Record<OrderStatus, OrderStatus[]> = {
       PENDING: ['CONFIRMED', 'CANCELLED'],
       CONFIRMED: ['SHIPPED', 'CANCELLED'],
@@ -429,7 +608,7 @@ export class OrdersService {
     }
     return this.prisma.$transaction(async tx => {
       const result = await tx.order.updateMany({
-        where: { id: orderId, status: order.status },
+        where: { id: orderId, status: order.status, moneyAction: null, paymentIssue: null },
         data: { status: newStatus, ...(newStatus === 'CANCELLED' && { stockDebited: false }) },
       });
       if (!result.count) throw new BadRequestException('Order already updated.');
@@ -451,6 +630,8 @@ export class OrdersService {
       buyerPhone: order.buyerPhone,
       buyerNotes: order.buyerNotes,
       paymentMethod: order.razorpayOrderId ? 'ONLINE' : 'COD',
+      moneyAction: order.paymentIssue ? 'REVIEW' : order.moneyAction,
+      moneyStatus: order.paymentIssue ? 'REVIEW' : order.moneyStatus,
       paymentStatus:
         order.razorpayPaymentId || (!order.razorpayOrderId && order.status === OrderStatus.DELIVERED)
           ? 'PAID'

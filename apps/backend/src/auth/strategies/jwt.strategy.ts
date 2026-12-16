@@ -7,10 +7,10 @@ import { SupabaseJwtPayload, AuthenticatedUser } from '../interfaces/jwt-payload
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
   constructor(configService: ConfigService) {
-    const jwtSecret =
-      configService.get<string>('SUPABASE_JWT_SECRET') ||
-      process.env.SUPABASE_JWT_SECRET ||
-      'fallback-dev-secret';
+    const jwtSecret = configService.get<string>('SUPABASE_JWT_SECRET')?.trim();
+    if (!jwtSecret || jwtSecret === 'fallback-dev-secret' || jwtSecret.startsWith('your-')) {
+      throw new Error('Configure SUPABASE_JWT_SECRET before starting the API.');
+    }
 
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),

@@ -317,6 +317,13 @@ model Order {
   // Online payment (Razorpay). No Razorpay order id = Cash on Delivery.
   // The payment id is stored only after the payment signature is verified.
   checkoutId String? @map("checkout_id") @db.Uuid
+  previousGatewayId String? @map("previous_gateway_id")
+  paymentIssue String? @map("payment_issue")
+  moneyAction     String? @map("money_action")
+  moneyStatus     String? @map("money_status")
+  moneyReference  String? @unique @map("money_reference")
+  moneyAccount    String? @map("money_account")
+  moneyActor      String? @map("money_actor") @db.Uuid
   stockDebited Boolean @default(false) @map("stock_debited")
   reservedUntil DateTime? @map("reserved_until")
   razorpayOrderId   String?   @map("razorpay_order_id")
@@ -331,6 +338,8 @@ model Order {
 
   @@map("orders")
   @@index([checkoutId])
+  @@index([razorpayOrderId])
+  @@index([moneyStatus])
   @@index([reservedUntil])
   @@index([buyerId])
   @@index([artisanId])

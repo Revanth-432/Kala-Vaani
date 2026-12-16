@@ -1,7 +1,7 @@
 import React, { useState, useCallback, useEffect } from 'react';
 import {
   View,
-  FlatList,
+  FlatList, Alert,
   Image,
   RefreshControl,
   TouchableOpacity,
@@ -48,6 +48,8 @@ interface BuyerOrder {
   currency: string;
   status: 'PENDING' | 'CONFIRMED' | 'SHIPPED' | 'DELIVERED' | 'CANCELLED';
   paymentMethod?: 'COD' | 'ONLINE';
+  moneyAction?: 'TRANSFER' | 'REFUND';
+  moneyStatus?: string;
   paymentStatus?: 'PENDING' | 'PAID';
   shippingAddress?: string | null;
   createdAt: string;
@@ -157,6 +159,27 @@ export default function BuyerOrdersScreen() {
     fetchOrders(true);
   }, [fetchOrders]);
 
+  const [busy, setBusy] = useState<string | null>(null);
+  const orderAction = async (id: string, action: 'cancel' | 'reconcile') => {
+    if (busy) return;
+    setBusy(id);
+    try {
+      const token = useAuthStore.getState().session?.access_token;
+      const res = await fetch(getApiBaseUrl() + '/orders/' + id + '/' + action, {
+        method: 'POST', headers: { Authorization: 'Bearer ' + token },
+      });
+      if (!res.ok) {
+        const error = await res.json().catch(() => ({}));
+        Alert.alert(t('buyer.orderFailed'), String(error.message ?? t('common.somethingWrong')));
+      }
+      await fetchOrders(true);
+    } catch {
+      Alert.alert(t('common.noConnection'), t('common.checkInternet'));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const renderOrderCard = ({ item }: { item: BuyerOrder }) => (
     <View className="mb-4 rounded-2xl border border-artisan-border bg-white p-4">
       <View className="flex-row items-start justify-between">
@@ -168,11 +191,31 @@ export default function BuyerOrdersScreen() {
         </View>
         <View style={{ gap: 6 }}>
           <StatusChip status={item.status} />
-          <PaymentChip method={item.paymentMethod} status={item.paymentStatus} />
+          {item.moneyAction ? (
+              <Text className="font-bold text-artisan-primary">
+                {t(item.moneyStatus === 'REVIEW' ? 'pay.review' :
+                  item.moneyStatus === 'REFUNDED' ? 'pay.refunded' :
+                  item.moneyStatus === 'SETTLED' ? 'pay.settled' :
+                  item.moneyStatus === 'TRANSFERRED' ? 'pay.transferred' :
+                  item.moneyAction === 'REFUND' ? 'pay.refunding' : 'pay.transferring')}
+              </Text>
+            ) : <PaymentChip method={item.paymentMethod} status={item.paymentStatus} />}
         </View>
       </View>
 
       <View className="mt-3">
+        {!item.moneyAction && ['PENDING', 'CONFIRMED'].includes(item.status) && (
+          item.paymentMethod === 'ONLINE' && item.paymentStatus !== 'PAID' ? (
+            <Button label={t('pay.check')} loading={busy === item.id} variant="secondary"
+              onPress={() => orderAction(item.id, 'reconcile')} />
+          ) : (
+            <Button label={t('pay.cancelOrder')} loading={busy === item.id} variant="ghost"
+              onPress={() => Alert.alert(t('pay.cancelOrder'), item.artisanName + ' · ₹' + item.totalAmount, [
+                { text: t('profile.cancel'), style: 'cancel' },
+                { text: t('common.yes'), style: 'destructive', onPress: () => orderAction(item.id, 'cancel') },
+              ])} />
+          )
+        )}
         {item.items && item.items.length > 0
           ? item.items.map((orderItem) => (
               <View key={orderItem.id} className="mb-2 flex-row items-center">

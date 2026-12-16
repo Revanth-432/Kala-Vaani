@@ -54,9 +54,12 @@ export class JwtAuthGuard implements CanActivate {
         );
       }
 
-      const roles: string[] =
-        (user.app_metadata?.roles as string[]) ||
-        [((user.user_metadata?.role as string) || 'ARTISAN')];
+      // Admin privileges must only come from server-managed Supabase app metadata.
+      const trusted = user.app_metadata?.roles;
+      const profileRole = user.user_metadata?.role;
+      const roles: string[] = Array.isArray(trusted)
+        ? trusted.filter(role => typeof role === 'string')
+        : [profileRole === 'BUYER' || profileRole === 'B2B_BUYER' ? profileRole : 'ARTISAN'];
 
       const authenticatedUser: AuthenticatedUser = {
         id: user.id,

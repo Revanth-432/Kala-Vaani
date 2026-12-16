@@ -1,3 +1,4 @@
+import { CatalogAiService } from './catalog-ai.service';
 import {
   Controller,
   Get,
@@ -34,7 +35,17 @@ import { ProductStatus } from '@artisan/database';
 @UseGuards(JwtAuthGuard)
 @Controller('catalog')
 export class CatalogController {
-  constructor(private readonly catalogService: CatalogService) {}
+  constructor(private readonly catalogService: CatalogService, private readonly ai: CatalogAiService) {}
+
+  @Post('analyze')
+  @HttpCode(200)
+  @ApiConsumes('multipart/form-data')
+  @UseInterceptors(FileFieldsInterceptor([
+    { name: 'image', maxCount: 1 }, { name: 'audio', maxCount: 1 },
+  ], { limits: { fileSize: 7 * 1024 * 1024, files: 2, fields: 0 } }))
+  analyze(@UploadedFiles() files: { image?: Express.Multer.File[]; audio?: Express.Multer.File[] }) {
+    return this.ai.analyze(files.image?.[0], files.audio?.[0]);
+  }
 
   @Get('my-crafts')
   @ApiOperation({
