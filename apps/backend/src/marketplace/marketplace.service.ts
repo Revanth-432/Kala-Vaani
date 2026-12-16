@@ -50,7 +50,7 @@ export class MarketplaceService {
     const products = await this.prisma.product.findMany({
       where: {
         status: {
-          in: [ProductStatus.PUBLISHED, ProductStatus.IN_REVIEW],
+          in: [ProductStatus.PUBLISHED],
         },
       },
       include: {
@@ -103,7 +103,7 @@ export class MarketplaceService {
         marketingUrl: marketingAsset?.url || null,
         similarityScore: undefined,
         status: p.status,
-        baseStock: p.baseStock,
+        baseStock: Math.min(p.baseStock, p.availableStock),
       };
     });
   }
@@ -133,7 +133,7 @@ export class MarketplaceService {
           p.id,
           p.category,
           p.status,
-          p.base_stock,
+          LEAST(p.base_stock, p.available_stock) AS base_stock,
           pt.title,
           pt.short_description,
           pm.craft_type,
@@ -169,7 +169,7 @@ export class MarketplaceService {
         JOIN users u ON u.id = p.artisan_id
         LEFT JOIN profiles prof ON prof.user_id = u.id
         WHERE 
-          p.status IN ('PUBLISHED', 'IN_REVIEW')
+          p.status = 'PUBLISHED'
           AND (
             pt.title ILIKE ('%' || $2 || '%')
             OR pt.short_description ILIKE ('%' || $2 || '%')
@@ -204,7 +204,7 @@ export class MarketplaceService {
           marketingUrl: row.marketing_url || null,
           similarityScore: row.similarity_score ? Number(row.similarity_score) : 0,
           status: row.status,
-          baseStock: row.base_stock ? Number(row.base_stock) : 10,
+          baseStock: Number(row.base_stock),
         }));
       }
     } catch (sqlErr: any) {
@@ -215,7 +215,7 @@ export class MarketplaceService {
     const fallbackProducts = await this.prisma.product.findMany({
       where: {
         status: {
-          in: [ProductStatus.PUBLISHED, ProductStatus.IN_REVIEW],
+          in: [ProductStatus.PUBLISHED],
         },
         OR: [
           { category: { contains: trimmedQuery, mode: 'insensitive' } },
@@ -276,7 +276,7 @@ export class MarketplaceService {
         marketingUrl: marketing,
         similarityScore: 0.85,
         status: p.status,
-        baseStock: p.baseStock,
+        baseStock: Math.min(p.baseStock, p.availableStock),
       };
     });
   }
@@ -286,7 +286,7 @@ export class MarketplaceService {
    */
   async getProductDetail(id: string) {
     const product = await this.prisma.product.findUnique({
-      where: { id },
+      where: { id, status: 'PUBLISHED' },
       include: {
         translations: true,
         metadata: true,
@@ -342,7 +342,7 @@ export class MarketplaceService {
       dimensions: product.metadata?.dimensions,
       weight: product.metadata?.weight,
       status: product.status,
-      baseStock: product.baseStock,
+      baseStock: Math.min(product.baseStock, product.availableStock),
       buyerCount,
       rating,
       reviews,

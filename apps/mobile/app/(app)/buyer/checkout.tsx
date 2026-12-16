@@ -1,3 +1,4 @@
+import { checkoutLines, useCartStore } from '../../../src/store/useCartStore';
 import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
@@ -66,7 +67,7 @@ interface ProductDetail {
 
 
 export default function BuyerCheckoutScreen() {
-  const { productId, inquiryId } = useLocalSearchParams<{ productId?: string; inquiryId?: string }>();
+  const { productId, inquiryId, cart } = useLocalSearchParams<{ cart?: string; productId?: string; inquiryId?: string }>();
   const router = useRouter();
   const { t, language } = useT();
   const insets = useSafeAreaInsets();
@@ -79,6 +80,11 @@ export default function BuyerCheckoutScreen() {
     }
   }, [role, isLoading, router]);
 
+  const fromCart = cart === '1';
+  const [cartLines] = useState(() => useCartStore.getState().items);
+  const [details, setDetails] = useState<ProductDetail[]>([]);
+  const placing = useRef(false);
+  const [requestId] = useState(() => Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
   const [product, setProduct] = useState<ProductDetail | null>(null);
   const [quantity, setQuantity] = useState(1);
   // Paying for an agreed bulk request: quantity and price are fixed
@@ -91,9 +97,20 @@ export default function BuyerCheckoutScreen() {
   const [orderConfirmed, setOrderConfirmed] = useState<any | null>(null);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('COD');
   // Online order already saved on the server, waiting for payment
-  const [pendingOnline, setPendingOnline] = useState<{ orderId: string; payment: RazorpayPaymentDetails } | null>(null);
+  const [pendingOnline, setPendingOnline] = useState<{ orderId: string; payment: RazorpayPaymentDetails; expiresAt: number } | null>(null);
   const [showRazorpay, setShowRazorpay] = useState(false);
   const [verifying, setVerifying] = useState(false);
+  useEffect(() => {
+    if (!pendingOnline || verifying) return;
+    const timeout = setTimeout(() => {
+      setShowRazorpay(false);
+      Alert.alert(t('buyer.unavailable'), t('buyer.viewMyOrders'), [
+        { text: t('buyer.viewMyOrders'), onPress: () => router.replace('/(app)/buyer-orders') },
+      ]);
+    }, Math.max(0, pendingOnline.expiresAt - Date.now()));
+    return () => clearTimeout(timeout);
+  }, [pendingOnline, verifying, router, t]);
+
   const [addressFromProfile, setAddressFromProfile] = useState(false);
   const addressEditedRef = useRef(false);
 
@@ -104,6 +121,15 @@ export default function BuyerCheckoutScreen() {
   useEffect(() => {
     const fetchProduct = async () => {
       try {
+        if (fromCart) {
+          const fresh = await Promise.all(cartLines.map(async line => {
+            const res = await fetch(getBaseApiUrl() + '/marketplace/' + line.id);
+            if (!res.ok) throw new Error('Item unavailable');
+            return await res.json() as ProductDetail;
+          }));
+          setDetails(fresh);
+          return;
+        }
         let id = productId;
         if (inquiryId) {
           const res = await fetch(`${getBaseApiUrl()}/b2b/inquiries/${inquiryId}`, {
@@ -111,6 +137,7 @@ export default function BuyerCheckoutScreen() {
           });
           if (res.ok) {
             const inquiry = await res.json();
+            if (!inquiry.agreedPrice) return;
             id = inquiry.productId;
             if (inquiry.agreedPrice) {
               setBulk({
@@ -137,7 +164,7 @@ export default function BuyerCheckoutScreen() {
     };
 
     fetchProduct();
-  }, [productId, inquiryId]);
+  }, [productId, inquiryId, fromCart, cartLines]);
 
   // Fill address and phone from the buyer's profile (saved from their last order)
   useEffect(() => {
@@ -166,11 +193,23 @@ export default function BuyerCheckoutScreen() {
     };
   }, [session?.access_token]);
 
-  const unitPrice = bulk ? bulk.agreedPrice : product?.pricing.recommendedPrice || 499;
-  const totalAmount = Math.round(unitPrice * quantity * 100) / 100;
+  const unitPrice = bulk ? bulk.agreedPrice : product?.pricing.recommendedPrice ?? 0;
+  const lines = fromCart
+    ? checkoutLines(cartLines, details)
+    : product ? [{ productId: product.id, quantity, expectedPrice: unitPrice }] : [];
+  const valid = lines.length > 0 && lines.every((line, i) => line.expectedPrice > 0 &&
+    (bulk || line.quantity <= ((fromCart ? details[i] : product)?.baseStock ?? 0)));
+  const totalAmount = lines.reduce((sum, l) => sum + Math.round(l.expectedPrice * 100) * l.quantity, 0) / 100;
+
+  const confirm = (data: any) => {
+    if (fromCart && useCartStore.getState().owner === session?.user.id) {
+      useCartStore.getState().purchased(cartLines);
+    }
+    setOrderConfirmed(data);
+  };
 
   const handlePlaceOrder = async () => {
-    if (!product) return;
+    if (!valid || placing.current) return;
 
     if (!shippingAddress.trim()) {
       Alert.alert(t('buyer.addressTitle'), t('buyer.addressMsg'));
@@ -189,6 +228,7 @@ export default function BuyerCheckoutScreen() {
 
     // Order already saved and waiting for payment: don't create a second one
     if (pendingOnline) {
+      if (Date.now() >= pendingOnline.expiresAt) return;
       if (paymentMethod === 'ONLINE') {
         setShowRazorpay(true);
       } else {
@@ -197,6 +237,7 @@ export default function BuyerCheckoutScreen() {
       return;
     }
 
+    placing.current = true;
     setSubmitting(true);
     try {
       const res = await fetch(`${getBaseApiUrl()}/orders`, {
@@ -206,12 +247,8 @@ export default function BuyerCheckoutScreen() {
           Authorization: `Bearer ${session.access_token}`,
         },
         body: JSON.stringify({
-          items: [
-            {
-              productId: product.id,
-              quantity,
-            },
-          ],
+          requestId,
+          items: lines,
           shippingAddress: shippingAddress.trim(),
           buyerPhone: buyerPhone.trim(),
           buyerNotes: buyerNotes.trim() || undefined,
@@ -223,10 +260,11 @@ export default function BuyerCheckoutScreen() {
       if (res.ok) {
         const data = await res.json();
         if (data.payment) {
-          setPendingOnline({ orderId: data.id, payment: data.payment });
-          setShowRazorpay(true);
+          const remaining = Date.parse(data.reservedUntil) - Date.parse(data.serverTime);
+          setPendingOnline({ orderId: data.id, payment: data.payment, expiresAt: Date.now() + remaining });
+          setShowRazorpay(remaining > 0);
         } else {
-          setOrderConfirmed(data);
+          confirm(data);
         }
       } else if (paymentMethod === 'ONLINE' && res.status === 503) {
         // Razorpay keys missing or Razorpay down: suggest cash on delivery
@@ -234,12 +272,13 @@ export default function BuyerCheckoutScreen() {
         Alert.alert(t('buyer.payOnline'), t('buyer.onlineNotReady'));
       } else {
         const errorData = await res.json().catch(() => ({}));
-        Alert.alert(t('buyer.orderFailed'), errorData.message || t('common.somethingWrong'));
+        Alert.alert(t('buyer.orderFailed'), String(errorData.message || t('common.somethingWrong')));
       }
     } catch (err) {
       console.warn('Place order error:', err);
       Alert.alert(t('common.noConnection'), t('common.checkInternet'));
     } finally {
+      placing.current = false;
       setSubmitting(false);
     }
   };
@@ -262,7 +301,7 @@ export default function BuyerCheckoutScreen() {
       if (!res.ok) throw new Error(`verify failed (${res.status})`);
       const data = await res.json();
       setPendingOnline(null);
-      setOrderConfirmed(data);
+      confirm(data);
     } catch (err) {
       console.warn('Payment verification error:', err);
       Alert.alert(t('buyer.paymentNotDone'), t('buyer.paymentVerifyFailed'));
@@ -279,11 +318,15 @@ export default function BuyerCheckoutScreen() {
         method: 'POST',
         headers: authHeaders(),
       });
-      if (!res.ok) throw new Error(`switch to COD failed (${res.status})`);
+      if (!res.ok) {
+        const error = await res.json().catch(() => ({}));
+        Alert.alert(t('buyer.orderFailed'), String(error.message || t('common.somethingWrong')));
+        return;
+      }
       const data = await res.json();
       setPendingOnline(null);
       setPaymentMethod('COD');
-      setOrderConfirmed(data);
+      confirm(data);
     } catch (err) {
       console.warn('Switch to COD error:', err);
       Alert.alert(t('common.noConnection'), t('common.checkInternet'));
@@ -295,7 +338,7 @@ export default function BuyerCheckoutScreen() {
   const handlePaymentDismiss = (message = t('buyer.paymentNotDoneMsg')) => {
     setShowRazorpay(false);
     Alert.alert(t('buyer.paymentNotDone'), message, [
-      { text: t('common.tryAgain'), onPress: () => setShowRazorpay(true) },
+      { text: t('common.tryAgain'), onPress: () => pendingOnline && Date.now() < pendingOnline.expiresAt && setShowRazorpay(true) },
       { text: t('buyer.cod'), onPress: switchToCashOnDelivery },
       { text: t('profile.cancel'), style: 'cancel' },
     ]);
@@ -329,7 +372,7 @@ export default function BuyerCheckoutScreen() {
             <View className="flex-row justify-between py-1">
               <Text className="text-base text-artisan-muted">{t('buyer.order')}</Text>
               <Text className="text-base font-bold text-artisan-slate">
-                #{orderConfirmed.id ? orderConfirmed.id.slice(0, 8).toUpperCase() : 'CONFIRMED'}
+                {(orderConfirmed.orderIds ?? [orderConfirmed.id]).map((id: string) => '#' + id.slice(0, 8).toUpperCase()).join(', ')}
               </Text>
             </View>
             <View className="flex-row justify-between py-1">
@@ -384,6 +427,17 @@ export default function BuyerCheckoutScreen() {
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
       >
+        {fromCart && cartLines.map((line, i) => (
+          <View key={line.id} className="mb-3 rounded-xl border border-artisan-border bg-white p-4">
+            <Text className="text-lg font-bold text-artisan-slate">{line.title}</Text>
+            <Text>{line.artisanName}</Text>
+            <Text>{line.quantity} × ₹{lines[i]?.expectedPrice || '—'}</Text>
+            {line.quantity > (details[i]?.baseStock ?? 0) && (
+              <Text className="text-artisan-error">{t('buyer.max', { n: details[i]?.baseStock ?? 0 })}</Text>
+            )}
+          </View>
+        ))}
+        {!valid && <Text className="mb-3 text-artisan-error">{t('buyer.unavailable')}</Text>}
         {product ? (
           <View className="mb-4 rounded-2xl border border-artisan-border bg-white p-3">
             <View className="flex-row items-center">
@@ -429,7 +483,7 @@ export default function BuyerCheckoutScreen() {
                   onMinus={() => !pendingOnline && setQuantity(Math.max(1, quantity - 1))}
                   onPlus={() => {
                     if (pendingOnline) return;
-                    const limit = product?.baseStock || 10;
+                    const limit = product?.baseStock ?? 0;
                     if (quantity >= limit) {
                       Alert.alert(t('buyer.limitTitle'), t('buyer.limitMsg', { n: limit }));
                       return;
@@ -449,6 +503,7 @@ export default function BuyerCheckoutScreen() {
             hint={addressFromProfile ? t('buyer.addressFromProfile') : undefined}
           >
             <Input
+              editable={!pendingOnline && !submitting}
               value={shippingAddress}
               onChangeText={(text) => {
                 addressEditedRef.current = true;
@@ -463,6 +518,7 @@ export default function BuyerCheckoutScreen() {
           <Field label={t('onb.phone')}>
             <IconInput
               icon={Phone}
+              editable={!pendingOnline && !submitting}
               value={buyerPhone}
               onChangeText={setBuyerPhone}
               placeholder="98765 43210"
@@ -472,6 +528,7 @@ export default function BuyerCheckoutScreen() {
           <Field label={t('buyer.noteOptional')} className="mb-0">
             <IconInput
               icon={MapPin}
+              editable={!pendingOnline && !submitting}
               value={buyerNotes}
               onChangeText={setBuyerNotes}
               placeholder={t('buyer.notePh')}
@@ -549,6 +606,7 @@ export default function BuyerCheckoutScreen() {
           }
           icon={paymentMethod === 'ONLINE' ? Smartphone : CheckCircle2}
           variant="success"
+          disabled={!valid || submitting || verifying}
           loading={submitting || verifying}
           onPress={handlePlaceOrder}
         />

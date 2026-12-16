@@ -55,5 +55,6 @@ export class SmartPublishDto {
   })
   @IsOptional()
   maxOrderLimit?: number | string;
+  availableStock!: number;
 }
 

@@ -165,12 +165,12 @@ export default function BuyerFeedScreen() {
 
   // Quick Add to Cart Handler
   const handleAddToCart = (item: FeedItem) => {
-    const maxLimit = item.baseStock || 10;
+    const maxLimit = item.baseStock ?? 0;
     addToCart(
       {
         id: item.id,
         title: item.title,
-        price: item.price || 499,
+        price: item.price ?? 0,
         thumbnailUrl: item.thumbnailUrl || item.marketingUrl || null,
         artisanName: item.artisanName,
         category: item.craftType || item.category,
@@ -192,7 +192,7 @@ export default function BuyerFeedScreen() {
   const renderCraftCard = ({ item }: { item: FeedItem }) => {
     const cartItem = cartItems.find((i) => i.id === item.id);
     const inCartQty = cartItem ? cartItem.quantity : 0;
-    const maxLimit = item.baseStock || 10;
+    const maxLimit = item.baseStock ?? 0;
 
     return (
       <View className="mb-4 overflow-hidden rounded-2xl border border-artisan-border bg-white">
@@ -233,13 +233,13 @@ export default function BuyerFeedScreen() {
                   <ProductStatsLine buyerCount={item.buyerCount} rating={item.rating} emptyKey="product.beFirst" size="sm" />
                 </View>
               </View>
-              <Text className="text-2xl font-bold text-artisan-success">₹{item.price || 499}</Text>
+              <Text className="text-2xl font-bold text-artisan-success">{item.price ? '₹' + item.price : '—'}</Text>
             </View>
           </View>
         </TouchableOpacity>
 
         <View className="flex-row items-center p-4" style={{ gap: 10 }}>
-          {inCartQty === 0 ? (
+          {!maxLimit || !item.price ? <Text className="flex-1 text-artisan-muted">{t('buyer.unavailable')}</Text> : inCartQty === 0 ? (
             <TouchableOpacity
               key="add"
               onPress={() => handleAddToCart(item)}
@@ -278,7 +278,7 @@ export default function BuyerFeedScreen() {
             </View>
           )}
 
-          <TouchableOpacity
+          <TouchableOpacity disabled={!maxLimit || !item.price} style={{ opacity: maxLimit && item.price ? 1 : 0.4 }}
             onPress={() => handleOrderNow(item)}
             activeOpacity={0.85}
             className="h-12 flex-1 flex-row items-center justify-center rounded-xl bg-artisan-primary"

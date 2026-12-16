@@ -44,6 +44,12 @@ export class CatalogController {
     return this.catalogService.getMyCrafts(user.id);
   }
 
+  @Patch(':id/stock')
+  async setStock(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string,
+    @Body('previous') previous: number, @Body('availableStock') availableStock: number) {
+    return this.catalogService.setStock(id, user.id, previous, availableStock);
+  }
+
   @Patch(':id/status')
   @ApiOperation({
     summary: 'Update craft status (e.g. ARCHIVED or PUBLISHED)',

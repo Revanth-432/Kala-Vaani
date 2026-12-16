@@ -288,7 +288,7 @@ export default function ArtisanOrdersScreen() {
 
         {/* Next step */}
         <View className="mt-3">
-          {item.status === 'PENDING' ? (
+          {item.status === 'PENDING' && !(item.paymentMethod === 'ONLINE' && item.paymentStatus !== 'PAID') ? (
             <Button
               key="accept"
               label={t('orders.accept')}

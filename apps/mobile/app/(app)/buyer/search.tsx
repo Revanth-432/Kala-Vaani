@@ -137,7 +137,7 @@ export default function BuyerSearchScreen() {
   const renderResultCard = ({ item }: { item: SearchResult }) => {
     const cartItem = cartItems.find((i) => i.id === item.id);
     const inCartQty = cartItem ? cartItem.quantity : 0;
-    const maxLimit = item.baseStock || 10;
+    const maxLimit = item.baseStock ?? 0;
 
     return (
       <View className="mb-3 rounded-2xl border border-artisan-border bg-white p-3">
@@ -167,13 +167,13 @@ export default function BuyerSearchScreen() {
                             {t('common.by', { name: item.artisanName })}
               {item.artisanRegion ? ` · ${item.artisanRegion}` : ''}
             </Text>
-            <Text className="mt-1 text-xl font-bold text-artisan-success">₹{item.price || 499}</Text>
+            <Text className="mt-1 text-xl font-bold text-artisan-success">{item.price ? '₹' + item.price : '—'}</Text>
             <ProductStatsLine buyerCount={item.buyerCount} rating={item.rating} emptyKey="product.beFirst" size="sm" />
           </View>
         </TouchableOpacity>
 
         <View className="mt-3 flex-row" style={{ gap: 10 }}>
-          {inCartQty === 0 ? (
+          {!maxLimit || !item.price ? <Text className="flex-1 text-artisan-muted">{t('buyer.unavailable')}</Text> : inCartQty === 0 ? (
             <TouchableOpacity
               key="add"
               onPress={() => {
@@ -181,7 +181,7 @@ export default function BuyerSearchScreen() {
                   {
                     id: item.id,
                     title: item.title,
-                    price: item.price || 499,
+                    price: item.price ?? 0,
                     thumbnailUrl: item.thumbnailUrl || item.marketingUrl || null,
                     artisanName: item.artisanName,
                     category: item.craftType || item.category,
@@ -224,7 +224,7 @@ export default function BuyerSearchScreen() {
               </TouchableOpacity>
             </View>
           )}
-          <TouchableOpacity
+          <TouchableOpacity disabled={!maxLimit || !item.price} style={{ opacity: maxLimit && item.price ? 1 : 0.4 }}
             onPress={() =>
               router.push({
                 pathname: '/(app)/buyer/checkout',

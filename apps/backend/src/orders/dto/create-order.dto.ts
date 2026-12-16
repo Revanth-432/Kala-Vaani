@@ -2,6 +2,11 @@ import {
   IsArray,
   IsIn,
   IsNotEmpty,
+  IsInt,
+  Max,
+  Matches,
+  ArrayMaxSize,
+  IsPositive,
   IsNumber,
   IsOptional,
   IsString,
@@ -26,36 +31,42 @@ export class OrderItemDto {
     example: 2,
     minimum: 1,
   })
-  @IsNumber()
+  @IsInt()
+  @Max(2147483647)
   @Min(1)
   quantity!: number;
+
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @IsPositive()
+  expectedPrice?: number;
 }
 
 export class CreateOrderDto {
+  @IsOptional()
+  @Matches(/^[A-Za-z0-9_-]{8,80}$/)
+  requestId?: string;
+
+
   @ApiProperty({
     description: 'List of order items',
     type: [OrderItemDto],
   })
+  @ArrayMaxSize(100)
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => OrderItemDto)
   items!: OrderItemDto[];
 
-  @ApiPropertyOptional({
-    description: 'Delivery address for the order',
-    example: '123 MG Road, Bengaluru, Karnataka, 560001',
-  })
-  @IsOptional()
+  @ApiProperty()
+  @Matches(/\S/)
   @IsString()
-  shippingAddress?: string;
+  shippingAddress!: string;
 
-  @ApiPropertyOptional({
-    description: 'Buyer contact phone number',
-    example: '+919876543210',
-  })
-  @IsOptional()
+  @ApiProperty()
+  @Matches(/\S/)
   @IsString()
-  buyerPhone?: string;
+  buyerPhone!: string;
 
   @ApiPropertyOptional({
     description: 'Special requests or custom specifications',
